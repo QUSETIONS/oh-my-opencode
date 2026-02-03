@@ -13,7 +13,9 @@ import { discoverSkills } from "../../features/opencode-skill-loader"
 import { getTaskToastManager } from "../../features/task-toast-manager"
 import { subagentSessions, getSessionAgent } from "../../features/claude-code-session-state"
 import { log, getAgentToolRestrictions, resolveModelPipeline, promptWithModelSuggestionRetry } from "../../shared"
-import { fetchAvailableModels, isModelAvailable } from "../../shared/model-availability"
+import { fetchAvailableModels, fuzzyMatchModel, isModelAvailable } from "../../shared/model-availability"
+import { AllModelsExhaustedError, CircuitBreaker, isRecoverableError } from "../../shared/circuit-breaker"
+import { burnModel, getBurnedModels } from "../../features/circuit-breaker-state"
 import { readConnectedProvidersCache } from "../../shared/connected-providers-cache"
 import { CATEGORY_MODEL_REQUIREMENTS } from "../../shared/model-requirements"
 
@@ -40,6 +42,79 @@ export interface ParentContext {
 interface SessionMessage {
   info?: { role?: string; time?: { created?: number }; agent?: string; model?: { providerID: string; modelID: string }; modelID?: string; providerID?: string }
   parts?: Array<{ type?: string; text?: string }>
+}
+
+function buildRuntimeFallbackChain(
+  fallbackChain: { providers: string[]; model: string; variant?: string }[] | undefined,
+  availableModels: Set<string>,
+  primaryModel: string | undefined,
+  variantByModel: Map<string, string>
+): string[] {
+  const chain: string[] = []
+  if (primaryModel) {
+    chain.push(primaryModel)
+  }
+
+  if (!fallbackChain) {
+    return chain
+  }
+
+  const isAvailabilityKnown = availableModels.size > 0
+  for (const entry of fallbackChain) {
+    for (const provider of entry.providers) {
+      if (isAvailabilityKnown) {
+        const match = fuzzyMatchModel(entry.model, availableModels, [provider])
+        if (match) {
+          if (!chain.includes(match)) {
+            chain.push(match)
+          }
+          if (entry.variant) {
+            variantByModel.set(match, entry.variant)
+          }
+          break
+        }
+      } else {
+        const candidate = `${provider}/${entry.model}`
+        if (!chain.includes(candidate)) {
+          chain.push(candidate)
+        }
+        if (entry.variant) {
+          variantByModel.set(candidate, entry.variant)
+        }
+      }
+    }
+  }
+
+  return chain
+}
+
+function getFallbackReason(error: unknown): "quota" | "network" | undefined {
+  if (!error || typeof error !== "object") return undefined
+  const anyError = error as { status?: number; statusCode?: number; response?: { status?: number } }
+  const status = anyError.status ?? anyError.statusCode ?? anyError.response?.status
+  if (status === 402) {
+    return "quota"
+  }
+  if (isRecoverableError(error)) {
+    return "network"
+  }
+  return undefined
+}
+
+function showModelFallbackToast(client: OpencodeClient, info: { failedModel: string; nextModel: string; reason?: "quota" | "network" }): void {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const tuiClient = client as any
+  if (!tuiClient.tui?.showToast) return
+
+  const reason = info.reason === "quota" ? "quota" : "network"
+  tuiClient.tui.showToast({
+    body: {
+      title: "Model fallback",
+      message: `Switched from ${info.failedModel} to ${info.nextModel} (${reason})`,
+      variant: "warning",
+      duration: 5000,
+    },
+  }).catch(() => {})
 }
 
 export async function resolveSkillContent(
@@ -583,24 +658,102 @@ export async function executeSyncTask(
       },
     })
 
+    const variantByModel = new Map<string, string>()
+    const primaryModel = categoryModel ? `${categoryModel.providerID}/${categoryModel.modelID}` : undefined
+    if (primaryModel && categoryModel?.variant) {
+      variantByModel.set(primaryModel, categoryModel.variant)
+    }
+
+    let runtimeFallbackChain: string[] = primaryModel ? [primaryModel] : []
+    if (args.category) {
+      const requirement = CATEGORY_MODEL_REQUIREMENTS[args.category]
+      if (requirement?.fallbackChain) {
+        const connectedProviders = readConnectedProvidersCache()
+        const availableModels = await fetchAvailableModels(client, {
+          connectedProviders: connectedProviders ?? undefined,
+        })
+        runtimeFallbackChain = buildRuntimeFallbackChain(
+          requirement.fallbackChain,
+          availableModels,
+          primaryModel,
+          variantByModel
+        )
+      }
+    }
+
     try {
       const allowDelegateTask = isPlanAgent(agentToUse)
-      await promptWithModelSuggestionRetry(client, {
-        path: { id: sessionID },
-        body: {
-          agent: agentToUse,
-          system: systemContent,
-          tools: {
-            task: false,
-            delegate_task: allowDelegateTask,
-            call_omo_agent: true,
-            question: false,
+
+      if (args.category && runtimeFallbackChain.length > 0) {
+        const burnedModels = getBurnedModels(sessionID)
+        const filteredChain = runtimeFallbackChain.filter((model) => !burnedModels.has(model))
+        if (filteredChain.length === 0) {
+          throw new AllModelsExhaustedError(runtimeFallbackChain, Array.from(burnedModels))
+        }
+
+        const breaker = new CircuitBreaker(filteredChain)
+
+        while (true) {
+          const activeModel = breaker.getActiveModel()
+          const parsedModel = parseModelString(activeModel)
+          if (!parsedModel) {
+            throw new Error(`Invalid model format "${activeModel}". Expected "provider/model" format.`)
+          }
+
+          const variant = variantByModel.get(activeModel)
+          try {
+            await promptWithModelSuggestionRetry(client, {
+              path: { id: sessionID },
+              body: {
+                agent: agentToUse,
+                system: systemContent,
+                tools: {
+                  task: false,
+                  delegate_task: allowDelegateTask,
+                  call_omo_agent: true,
+                  question: false,
+                },
+                parts: [{ type: "text", text: args.prompt }],
+                model: { providerID: parsedModel.providerID, modelID: parsedModel.modelID },
+                ...(variant ? { variant } : {}),
+              },
+            })
+            break
+          } catch (promptError) {
+            if (!isRecoverableError(promptError)) {
+              throw promptError
+            }
+
+            const reason = getFallbackReason(promptError)
+            const failedModel = activeModel
+            burnModel(sessionID, failedModel)
+            breaker.markModelFailed(failedModel)
+
+            const nextModel = breaker.getActiveModel()
+            log("[delegate_task] model fallback", { sessionID, failedModel, nextModel, reason })
+            if (toastManager) {
+              showModelFallbackToast(client, { failedModel, nextModel, reason })
+            }
+          }
+        }
+      } else {
+        await promptWithModelSuggestionRetry(client, {
+          path: { id: sessionID },
+          body: {
+            agent: agentToUse,
+            system: systemContent,
+            tools: {
+              task: false,
+              delegate_task: allowDelegateTask,
+              call_omo_agent: true,
+              question: false,
+            },
+            parts: [{ type: "text", text: args.prompt }],
+            ...(categoryModel ? { model: { providerID: categoryModel.providerID, modelID: categoryModel.modelID } } : {}),
+            ...(categoryModel?.variant ? { variant: categoryModel.variant } : {}),
           },
-          parts: [{ type: "text", text: args.prompt }],
-          ...(categoryModel ? { model: { providerID: categoryModel.providerID, modelID: categoryModel.modelID } } : {}),
-          ...(categoryModel?.variant ? { variant: categoryModel.variant } : {}),
-        },
-      })
+        })
+      }
     } catch (promptError) {
       if (toastManager && taskId !== undefined) {
         toastManager.removeTask(taskId)
