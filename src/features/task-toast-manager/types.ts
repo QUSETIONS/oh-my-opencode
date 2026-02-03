@@ -6,6 +6,9 @@ export interface ModelFallbackInfo {
   model: string
   type: "user-defined" | "inherited" | "category-default" | "system-default"
   source?: ModelSource
+  reason?: "quota" | "network"
+  failedModel?: string
+  nextModel?: string
 }
 
 export interface TrackedTask {
